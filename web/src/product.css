@@ -1,0 +1,51 @@
+/* 主备只表达选择顺序，配额环同时给出用量和上限。 */
+[data-product="gateway"] {
+  .sidebar-footer .icon-btn, .brand .icon-btn { margin-left: auto; }
+  .gw-store { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .gw-store svg { margin-right: 4px; }
+  .gw-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .gw-stats .stat { padding-block: 16px; }
+  .gw-stats .stat > strong { font-size: clamp(23px, 2.1vw, 30px); overflow-wrap: anywhere; }
+  .gw-step { display: contents; }
+  .gw-arrow { color: #869cb3; flex: none; }
+  .route-flow { align-items: stretch; }
+  .route-flow .gw-arrow { align-self: center; }
+  .node { flex-basis: 0; gap: 9px; }
+  .node strong svg { color: var(--tone); margin-right: 4px; vertical-align: -3px; }
+  .node .between { gap: 6px; }
+  .node .link { min-height: 24px; padding: 2px 4px; }
+  .gw-drill { border-top: 1px solid var(--line); padding-top: 16px; gap: 8px; }
+  .gw-drill > span { font-size: 13px; color: var(--muted); margin-right: auto; }
+  .gw-drill select { font-size: 13px; }
+  .gw-meter { display: flex; align-items: center; gap: 17px; }
+  .gw-meter + .gw-meter { border-top: 1px solid var(--line); padding-top: 15px; }
+  .gw-meter .ring { width: 62px; font-size: 12px; }
+  .gw-meter .ring::before { inset: 8%; }
+  .gw-meter p { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .gw-meter b { font-size: 18px; margin-right: 4px; }
+  .gw-table { max-height: 460px; overflow: auto; }
+  .gw-table thead { position: sticky; top: 0; z-index: 1; }
+  .gw-table summary { padding: 2px; overflow-wrap: anywhere; }
+  .gw-table details[open] summary { margin-bottom: 10px; }
+  .panel-head > select { width: auto; }
+  .toolbar > input { flex: 1 1 140px; }
+  .prose { white-space: pre-line; }
+  .toolbar > .search { flex: 1 1 240px; }
+  @media (max-width: 1180px) {
+    .gw-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gateway-layout { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 700px) {
+    .gw-stats { gap: 10px; }
+    .gw-stats .stat { padding: 14px; }
+    .gw-stats .stat svg { display: none; }
+    .gw-stats .stat > span { font-size: 12px; }
+    .gw-drill > span { flex-basis: 100%; }
+    .gw-arrow { transform: rotate(90deg); }
+    .node { flex-basis: auto; }
+    .gw-store svg { display: none; }
+  }
+}
+
+[data-product="gateway"] .gw-register summary { color: var(--primary); font-weight: 600; }
+[data-product="gateway"] .gw-register[open] summary { margin-bottom: 12px; }
