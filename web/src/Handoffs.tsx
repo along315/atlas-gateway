@@ -148,10 +148,10 @@ function TaskView({ item, reviewer, actions }: { item: Task, reviewer: boolean, 
 }
 
 /** 以本店商品提交可追溯的专属服务任务。@param props 当前身份、调用控制器与可选工具等级。@returns 移交工作区。@throws 无。 */
-export function Handoffs({ user, actions, tools }: { user: User, actions: Actions, tools?: Overview['tools'] }) {
+export function Handoffs({ user, actions, tools, demo }: { user: User, actions: Actions, tools?: Overview['tools'], demo: boolean }) {
   const list = useRead<{ items: Task[] }>('/api/gateway/handoffs', actions.revision)
   const [selected, setSelected] = useState('')
-  const [code, setCode] = useState('TRAVEL-01')
+  const [code, setCode] = useState(demo ? 'TRAVEL-01' : '')
   const [channel, setChannel] = useState('a2a')
   const [product, setProduct] = useState<Service>()
   const [filter, setFilter] = useState('')
@@ -220,7 +220,7 @@ export function Handoffs({ user, actions, tools }: { user: User, actions: Action
             /** 更换商品并重置提交标识。参数为值变更事件，无返回值，无异常。 */
             e => { setCode(e.target.value); setProduct(undefined); key.current = newId() }} /></label>
         <button disabled={actions.busy || !code.trim()} onClick={lookup}><Search />MCP 查商品</button>
-        {user.role !== 'reviewer' && <><label className="field">发起通道<select value={channel} onChange={
+        {user.role !== 'reviewer' && <><label className="field">发起通道<select disabled={actions.busy} value={channel} onChange={
           /** 选择任务通道。参数为值变更事件，无返回值，无异常。 */
           e => setChannel(e.target.value)}>
           <option value="a2a">A2A 任务</option><option value="console">平台移交</option></select></label>

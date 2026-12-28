@@ -2,11 +2,12 @@ import { useState, type FormEvent } from 'react'
 import { Check, Copy, History, KeyRound, Plus, ShieldOff } from 'lucide-react'
 import { api } from './api'
 import { ReadState, stamp, useRead, type Actions } from './GatewayControls'
-import { modes, models, scopes, QuotaMeters, type ConsoleProps, type Provider, type Quota } from './Routing'
+import { SceneRoutes } from './Release'
+import { modes, models, scenes, scopes, QuotaMeters, type ConsoleProps, type Provider, type Quota } from './Routing'
 
 type Version = {
   version: number, reason: string, created_at: string,
-  policy: { providers: Record<string, Provider>, quotas: Record<Quota['scope'], Quota> },
+  policy: { routes?: Record<string, string>, providers: Record<string, Provider>, quotas: Record<Quota['scope'], Quota> },
 }
 
 /** 编辑单一层级的两个配额。@param props 控制器、配额对象和数字版本。@returns 额度表单。@throws 无。 */
@@ -111,6 +112,37 @@ function Credentials({ data, admin, actions }: ConsoleProps) {
   </section>
 }
 
+/** 从本店凭据或登录身份查询具体的三级用量。@param props 网关快照和操作控制器。@returns 查询选择器与配额统计。@throws 无。 */
+function Usage({ data, actions }: ConsoleProps) {
+  const [selected, setSelected] = useState('')
+  const [model, setModel] = useState('atlas-auto')
+  const credential = data.keys.find(
+    /** 只接受本次回读仍可见的凭据。参数为凭据摘要对象，返回匹配布尔值，无异常。 */
+    item => item.id === selected)
+  const target = credential?.model ?? model
+  const params = new URLSearchParams({ model: target })
+  if (credential) params.set('key_id', credential.id)
+  const query = useRead<{ items: Quota[] }>('/api/gateway/quotas?' + params, actions.revision)
+  return <div className="stack">
+    <div className="panel form-grid">
+      <label>查询身份<select value={credential?.id ?? ''} onChange={
+        /** 切换密钥并采用其授权模型。参数为选择变更事件，无返回值，无异常。 */
+        e => setSelected(e.target.value)}><option value="">当前登录身份</option>
+        {data.keys.map(
+          /** 只显示用途和截短编号，不处理凭据值。参数为密钥摘要，返回选项，无异常。 */
+          item => <option key={item.id} value={item.id}>{item.name} · {item.id.slice(-8)}{!item.active && ' · 已撤销'}</option>)}
+      </select></label>
+      <label>配额模型<select value={target} disabled={Boolean(credential)} onChange={
+        /** 切换当前登录身份的查询模型。参数为选择变更事件，无返回值，无异常。 */
+        e => setModel(e.target.value)}>{models.map(
+          /** 生成可查询的档位。参数为逻辑模型名字符串，返回选项，无异常。 */
+          name => <option key={name}>{name}</option>)}</select></label>
+    </div>
+    {query.data ? <QuotaMeters quotas={query.data.items} caption={(credential?.name ?? '当前登录身份') + ' · ' + target} /> :
+      <ReadState {...query} retry={actions.reload} />}
+  </div>
+}
+
 /** 组合当前用量、层级编辑和凭据生命周期。@param props 网关快照、管理员标志和控制器。@returns 配额管理页。@throws 无。 */
 export function Limits(props: ConsoleProps) {
   const { data, admin, actions } = props
@@ -130,14 +162,14 @@ export function Limits(props: ConsoleProps) {
       {admin ? <ChangeQuota key={scope + data.version} quota={quota} version={data.version} actions={actions} /> :
         <dl className="kv"><dt>每分钟请求数</dt><dd>{quota.rpm}</dd><dt>每月请求数</dt><dd>{quota.monthly}</dd></dl>}
       <small>每次请求同时检查三层上限，任一层超额即拒绝。修改额度不会清零已用次数。</small>
-    </section><QuotaMeters quotas={data.quotas} /></div>
+    </section><Usage {...props} /></div>
     <Credentials {...props} />
   </>
 }
 
 /** 展示历史配置并按当前版本重新发布。@param props 操作控制器、管理员标志及当前快照。@returns 版本索引与详情。@throws 无。 */
 export function Versions({ actions, admin, data }: ConsoleProps) {
-  const [confirm, setConfirm] = useState(false)
+  const [confirm, setConfirm] = useState('')
   const history = useRead<{ items: Version[] }>('/api/gateway/versions', actions.revision)
   const [selected, setSelected] = useState(0)
   const snapshot = history.data?.items.find(
@@ -145,7 +177,7 @@ export function Versions({ actions, admin, data }: ConsoleProps) {
     row => row.version === selected) ?? history.data?.items[0]
   /** 让服务端重新验证门禁并生成新版本，不回滚历史用量。@param version 目标版本数字。@returns 无。@throws 无。 */
   function restore(version: number) {
-    setConfirm(false)
+    setConfirm('')
     void actions.run(
       /** 根据快照生成新策略版本。无参数，异步返回结果提示，接口异常交由控制器处理。 */
       async () => {
@@ -156,16 +188,16 @@ export function Versions({ actions, admin, data }: ConsoleProps) {
         return '已按 v' + version + ' 的配置发布 v' + result.version
       })
   }
-  if (!history.data) return <ReadState {...history} retry={actions.reload} />
-  if (!snapshot) return <div className="empty">没有已归档的版本</div>
-  return <div className="split left-narrow">
+  return <div className="stack"><SceneRoutes {...{ actions, admin, data }} />
+    {!history.data ? <ReadState {...history} retry={actions.reload} /> : !snapshot ? <div className="empty">没有已归档的版本</div> :
+    <div className="split left-narrow">
     <section className="panel stack"><div className="panel-head"><h2><History />策略变更</h2><small>最近 100 条</small></div>
       <div className="list">{history.data.items.map(
         /** 展示历史版本索引。记录对象 item，返回界面节点，无异常。 */
         item => <button className={'list-item' + (snapshot === item ? ' active' : '')}
           key={item.version} aria-pressed={snapshot === item} onClick={
             /** 切换快照并取消上次确认。无参数，无返回值，无异常。 */
-            () => { setSelected(item.version); setConfirm(false) }}>
+            () => { setSelected(item.version); setConfirm('') }}>
           <strong>v{item.version} · {item.reason}</strong><small>{stamp(item.created_at)}</small></button>)}</div>
     </section>
     <section className="panel stack"><h2>v{snapshot.version} 策略快照</h2>
@@ -174,6 +206,9 @@ export function Versions({ actions, admin, data }: ConsoleProps) {
         ([key, node]) => <div className="inset" key={key}>
           <h3>{node.name}</h3><p>{modes[node.mode]} · {node.enabled ? '启用' : '停用'}</p>
           {node.secret_ref && <p>凭据引用 {node.secret_ref}</p>}{node.gate_run && <p>评测编号 {node.gate_run}</p>}</div>)}</div>
+      {snapshot.policy.routes && <div className="row">{Object.entries(snapshot.policy.routes).map(
+        /** 按归档快照展示历史路线。参数为场景名和模型名元组，返回标签，无异常。 */
+        ([scene, model]) => <span className="tag" key={scene}>{scenes[scene] ?? scene} · {model}</span>)}</div>}
       <div className="table-wrap"><table><thead><tr><th>层级</th><th>每分钟</th><th>每月</th></tr></thead>
         <tbody>{Object.entries(snapshot.policy.quotas).map(
           /** 展示配额存档。参数为字段元组 [key, limits]，返回界面节点，无异常。 */
@@ -182,16 +217,17 @@ export function Versions({ actions, admin, data }: ConsoleProps) {
       </table></div>
       {admin && snapshot.version < data.version && <div className="between">
         <small>重新发布会保留当前用量和账单，并复核外部供应商门禁。</small>
-        {confirm ? <div className="actions"><button onClick={
+        {confirm === snapshot.version + ':' + data.version ? <div className="actions"><button onClick={
           /** 取消重新发布。无参数，无返回值，无异常。 */
-          () => setConfirm(false)}>取消</button>
+           () => setConfirm('')}>取消</button>
           <button className="primary" disabled={actions.busy || history.loading} onClick={
             /** 应用选定快照。无参数，无返回值，无异常。 */
             () => restore(snapshot.version)}>确认发布</button></div> :
           <button disabled={actions.busy || history.loading} onClick={
             /** 发起重新发布确认。无参数，无返回值，无异常。 */
-            () => setConfirm(true)}>按此版本重新发布</button>}
+            () => setConfirm(snapshot.version + ':' + data.version)}>按此版本重新发布</button>}
       </div>}
     </section>
+  </div>}
   </div>
 }

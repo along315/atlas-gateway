@@ -16,10 +16,12 @@ from sqlalchemy.orm import Session
 
 from .core import Actor, SessionLocal, audit, db, digest, peer, resolve_actor
 from .gateway_models import (
-    Chat, UpstreamFailure, configured_models, configured_source, cost, external_call, inspect_chat, last_user,
-    local_call, reported_usage, route, verified_result,
+    Chat, NotSent, UpstreamFailure, configured_models, configured_source, cost, external_call, inspect_chat, last_user,
+    local_call, reported_usage, route, unique_fields, verified_result,
 )
-from .gateway_store import UNPRICED, Call, Credential, Policy, policy, production, record, uid, usage
+from .gateway_billing import estimate, tariff
+from .gateway_release import identity, reserve_candidate
+from .gateway_store import PRICE_VERSION, UNPRICED, Call, Credential, Policy, policy, production, record, uid, usage
 
 router = APIRouter()
 COOLDOWN = 30
@@ -38,6 +40,9 @@ class Attempt:
     fault: bool
     mapping: dict
     source: str
+    fingerprint: str = ""
+    candidate_id: str = ""
+    price: dict | None = None
 
 
 def safety(me: Actor, stage: str, text: str, trace_id: str) -> None:
@@ -93,7 +98,7 @@ def deployment(raw: object) -> dict:
     """从 raw 兼容响应裁剪可核查的模型版本与通道，返回字典，缺失时返回空映射。"""
     if not isinstance(raw, dict) or not isinstance(raw.get("model"), str):
         return {}
-    if not re.fullmatch(r"[a-zA-Z0-9_./:-]{1,120}", raw["model"]) or raw["model"].startswith(("sk-", "gw_live_")):
+    if not re.fullmatch(r"[a-zA-Z0-9_./:-]{1,192}", raw["model"]) or raw["model"].startswith(("sk-", "gw_live_")):
         return {}
     result = {"upstream_model": raw["model"]}
     if type(raw.get("revision")) is int and raw["revision"] >= 0 and raw.get("channel") in ("text", "voice"):
@@ -103,6 +108,8 @@ def deployment(raw: object) -> dict:
 
 def identify(request: Request, session: Session, model: str) -> Actor:
     """从 request 和 session 校验模型 model 访问权，返回 Actor，凭据失效或越权抛 401/403。"""
+    if len(request.headers.getlist("authorization")) > 1:
+        raise HTTPException(401, "重复的认证头")
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() == "bearer" and token.startswith("gw_live_"):
         key = session.scalar(select(Credential).where(Credential.digest == digest(token), Credential.active.is_(True)))
@@ -114,8 +121,8 @@ def identify(request: Request, session: Session, model: str) -> Actor:
     me = resolve_actor(request, session)
     if me.role == "service" and production(session):
         try:
-            allowed = json.loads(os.getenv("ATLAS_GATEWAY_CLIENTS_JSON", "{}"))[me.shop_id]
-            if not isinstance(allowed, list) or me.name not in allowed:
+            allowed = json.loads(os.getenv("ATLAS_GATEWAY_CLIENTS_JSON", "{}"), object_pairs_hook=unique_fields)[me.shop_id]
+            if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed) or me.name not in allowed:
                 raise ValueError
         except (KeyError, TypeError, ValueError) as error:
             raise HTTPException(403, "本店未授权该服务调用模型") from error
@@ -129,7 +136,13 @@ def eligible(session: Session, rule: Policy, config: dict) -> bool:
     if not config["enabled"]:
         return False
     if config["mode"] == "external":
-        return True
+        # 旧策略和演示策略即使已启用，也没有在当前生产档位签收。
+        return not production(session) or (config.get("gate_status") == "released"
+                                           and config.get("profile") == "production"
+                                           and bool(config.get("model_version")) and bool(config.get("candidate_id"))
+                                           and bool(config.get("gate_run")) and isinstance(config.get("binding"), dict)
+                                           and config["binding"].get("target") == "gateway"
+                                           and config["binding"].get("model_version") == config["model_version"])
     live_nodes = any(p["enabled"] and p["mode"] == "external" for p in rule.config["providers"].values())
     return not production(session) and (not live_nodes or os.getenv("ATLAS_GATEWAY_ALLOW_OFFLINE_FALLBACK") == "1")
 
@@ -158,8 +171,22 @@ def choose(session: Session, me: Actor, rule: Policy, call: Call, candidates: tu
             record(session, me, "fallback", "主供应商不可用，改由备用供应商处理", name, call.id)
         # 旧的共享策略没有冻结调用通道，不能猜测其已获准向 AppKey 发送数据。
         source = "offline" if config["mode"] == "offline" else config.get("source", "upstream")
-        return Attempt(name, config["mode"], config["secret_ref"], health["epoch"], fault, config.get("models", {}), source)
+        mapping, ref = config.get("models", {}), config["secret_ref"]
+        price = None
+        if config["mode"] == "external":
+            call.price_version = UNPRICED
+            price = tariff(me.shop_id, ref, mapping.get(call.model, ""))
+        return Attempt(name, config["mode"], ref, health["epoch"], fault, mapping, source,
+                       config.get("model_version", ""), price=price)
     call.status = "failed"
+    if not call.reason and rule.config.get("pending_providers"):
+        call.reason = "旧版评测缺少候选签收，暂不接收业务流量"
+        for pending in rule.config["pending_providers"].values():
+            try:
+                if configured_models(me.shop_id, pending["secret_ref"]) != pending["models"]:
+                    call.reason = "上游模型映射已变更，需重新评测发布"
+            except UpstreamFailure:
+                call.reason = "待签收节点部署配置不可用"
     call.reason = call.reason or "暂无可用供应商"
     record(session, me, "unavailable", call.reason, call.provider or "", call.id)
     return None
@@ -168,6 +195,11 @@ def choose(session: Session, me: Actor, rule: Policy, call: Call, candidates: tu
 def settle_health(session: Session, me: Actor, rule: Policy, call: Call, attempt: Attempt, failure: str) -> None:
     """按 attempt 和 failure 更新 rule 健康状态，用 session 为 me 的 call 留证，无返回，存储异常向上传递。"""
     name = attempt.name
+    if attempt.candidate_id:
+        # 评测失败不能给在线供应商计入熔断，更不能借用备用节点冒充被评测模型。
+        if failure:
+            record(session, me, "candidate_failed", failure, name, call.id)
+        return
     health = rule.health[name].copy()
     if health["epoch"] != attempt.epoch:
         record(session, me, "late", "迟到结果不参与当前熔断计数", name, call.id)
@@ -188,7 +220,9 @@ def settle_health(session: Session, me: Actor, rule: Policy, call: Call, attempt
 def admit(session: Session, me: Actor, request: Request, body: Chat) -> tuple[Call, Attempt | None]:
     """校验 me 的 request 和 body 并在 session 预占额度，返回账单及尝试，拒绝抛 HTTPException。"""
     inspect_chat(body)
-    scene, model = route(body, request.headers.get("X-Atlas-Scene"))
+    identifiers = request.headers.getlist("X-Atlas-Candidate")
+    if len(identifiers) > 1:
+        raise HTTPException(422, "禁止传递多个候选编号")
     raw_key = request.headers.get("Idempotency-Key")
     if raw_key is not None and not 1 <= len(raw_key) <= 128:
         raise HTTPException(422, "请求去重标识长度无效")
@@ -199,6 +233,8 @@ def admit(session: Session, me: Actor, request: Request, body: Chat) -> tuple[Ca
         session.rollback()
         safety(me, "input", last_user(body), call_id)
     rule = policy(session, me.shop_id, lock=True)
+    scene, model = route(body, request.headers.get("X-Atlas-Scene"), rule.config.get("routes"))
+    candidate = reserve_candidate(session, rule, me, body, identifiers[0]) if identifiers else None
     if me.user_id.startswith("key:"):
         # 在发放额度的最终写入边界再次核验，和撤销操作共用同一把店铺锁。
         valid = session.scalar(select(Credential.id).where(
@@ -220,7 +256,13 @@ def admit(session: Session, me: Actor, request: Request, body: Chat) -> tuple[Ca
     call = Call(id=call_id, shop_id=me.shop_id, principal=me.user_id,
                 request_key=request_key, requested=body.model, scene=scene, model=model, version=rule.version)
     session.add(call)
-    attempt = choose(session, me, rule, call, ("primary", "backup"))
+    if candidate:
+        call.provider, call.price_version = "candidate", UNPRICED
+        attempt = Attempt("candidate", "external", candidate.secret_ref, candidate.id, False, candidate.models,
+                          candidate.source, candidate.fingerprint, candidate.id,
+                          tariff(me.shop_id, candidate.secret_ref, candidate.models[model]))
+    else:
+        attempt = choose(session, me, rule, call, ("primary", "backup"))
     session.commit()
     return call, attempt
 
@@ -270,9 +312,14 @@ def complete(request: Request, body: Chat, session: Session = Depends(db)) -> di
                     raise UpstreamFailure("上游模型映射已变更，需重新评测发布")
                 if configured_source(attempt.ref) != attempt.source:
                     raise UpstreamFailure("上游调用通道已变更，需重新评测发布")
+                if attempt.fingerprint and identity(me.shop_id, attempt.ref, production(session))[2] != attempt.fingerprint:
+                    raise UpstreamFailure("上游部署已变更，需重新评测发布")
                 # 从这里开始，上游即使超时或回包无效也可能已经计费。不能再次发送同一请求。
                 dispatched = True
                 raw = external_call(body, call.model, me.shop_id, attempt.ref)
+                if attempt.fingerprint and (deployment(raw).get("upstream_model") != attempt.mapping[call.model]
+                                            or raw.get("model_origin") == "configured"):
+                    raise UpstreamFailure("上游返回的物理模型与签收目标不一致")
                 if attempt.ref == "shared" and (not isinstance(raw, dict) or raw.get("source") != attempt.source):
                     raise UpstreamFailure("共享模型返回的通道与授权不一致")
             else:
@@ -280,6 +327,8 @@ def complete(request: Request, body: Chat, session: Session = Depends(db)) -> di
             choice, tokens = verified_result(body, raw)
             output = choice["message"]["content"] or json.dumps(choice["message"]["tool_calls"], ensure_ascii=False)
             safety(me, "output", output, call.id)
+        except NotSent as error:
+            dispatched, failure = False, str(error)
         except UpstreamFailure as error:
             failure = str(error)
         except HTTPException as error:
@@ -292,23 +341,32 @@ def complete(request: Request, body: Chat, session: Session = Depends(db)) -> di
         ).execution_options(populate_existing=True)).one()
         if call.status != "pending":
             raise HTTPException(409, "原请求已失效，请人工复核")
-        count = reported_usage(raw).get("total_tokens")
+        measured = reported_usage(raw)
+        count = measured.get("total_tokens")
         metadata = {**deployment(raw), "source": attempt.source}
         if attempt.mode == "external":
             metadata.setdefault("upstream_model", attempt.mapping.get(call.model))
+        if attempt.fingerprint:
+            metadata["model_version"] = attempt.fingerprint
+        if attempt.candidate_id:
+            metadata["candidate_id"] = attempt.candidate_id
         if dispatched:
             # 只累计可核实的值。旧表的整数列保存已知部分，明细和价目版本保留未知状态。
-            call.price_version = UNPRICED
-            charge, billing = None, "unconfirmed"
+            charge = (estimate(attempt.price, measured)
+                      if deployment(raw).get("upstream_model") == attempt.mapping[call.model] and count else None)
+            billing = "estimated" if charge is not None else "unconfirmed"
+            call.price_version = "rate:" + attempt.price["version"] if charge is not None else UNPRICED
+            call.cost_cents += charge or 0
         else:
             count = count or 0
+            call.price_version = PRICE_VERSION
             charge = cost(call.model, count)
             billing = "estimated" if attempt.mode == "offline" else "not_sent"
             call.cost_cents += charge
         if count is not None:
             call.tokens += count
         call.attempts = [*call.attempts, {
-            **metadata,
+            **metadata, "usage": measured or None, "tariff": attempt.price,
             "provider": attempt.name, "mode": attempt.mode, "latency_ms": elapsed, "tokens": count,
             "cost_cents": charge, "reason": blocked.detail if blocked else failure,
             "billing": billing,
@@ -321,7 +379,7 @@ def complete(request: Request, body: Chat, session: Session = Depends(db)) -> di
             raise blocked
         if failure:
             call.reason = failure
-            # 仅离线演练或未向任何模型发出的本地预检失败允许换路。
+            # 仅离线演练、发送前的配置或连接失败允许换路，对端接收状态不明时禁止重放。
             retry = not dispatched and attempt.name == "primary" and rule.version == call.version
             candidates = ("backup",) if retry else ()
             attempt = choose(session, me, rule, call, candidates)
@@ -338,8 +396,8 @@ def complete(request: Request, body: Chat, session: Session = Depends(db)) -> di
             "gateway": {"provider": call.provider, "scene": call.scene, "fallback": call.fallback,
                         "cost_cents": charge, "mode": attempt.mode, "policy_version": call.version,
                         "billing": call.attempts[-1]["billing"], "logical_model": call.requested,
-                        "price_version": None if dispatched else call.price_version,
-                        "currency": None if dispatched else "USD", **metadata},
+                        "price_version": None if charge is None else call.price_version,
+                        "currency": None if charge is None else "USD", **metadata},
         }
         if body.stream:
             return TrackedStream(data, (body.stream_options or {}).get("include_usage") is True, me)

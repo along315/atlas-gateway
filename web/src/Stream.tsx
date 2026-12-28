@@ -21,7 +21,7 @@ export async function receive(init: RequestInit, update: (chunk: Delivery) => vo
   })
   if (!response.ok) {
     // 让公共会话层核验一次身份，不能重放可能已经计费的 POST。
-    if (response.status === 401) await api('/api/auth/me')
+    if (response.status === 401) await api('/api/gateway')
     const detail = response.headers.get('content-type')?.includes('application/json') ? (await response.json()).detail : null
     throw new Error(typeof detail === 'string' ? detail : '流式调用未完成，请核对调用记录。')
   }
@@ -46,9 +46,11 @@ export async function receive(init: RequestInit, update: (chunk: Delivery) => vo
           return
         }
         const event: Frame = JSON.parse(body)
-        if (!event.id || (message && message.id !== event.id)) throw new Error('流式请求号不一致。')
+        if (!event.id || !event.model || (message && (message.id !== event.id || message.model !== event.model))) throw new Error('流式请求号不一致。')
         if (!message) message = { id: event.id, model: event.model, text: '', complete: false }
         const choice = event.choices[0]
+        // 结束原因之后仅允许单独的用量帧，后续正文或重复结束帧都不计作完整交付。
+        if (final && choice) throw new Error('结束帧后出现额外内容。')
         message.text += choice?.delta?.content ?? ''
         if (choice?.finish_reason) final = true
         if (event.usage?.total_tokens !== undefined) message.tokens = event.usage.total_tokens
@@ -58,6 +60,8 @@ export async function receive(init: RequestInit, update: (chunk: Delivery) => vo
   } catch {
     throw new Error('流式交付中断，请先核对账单。系统未重新发起调用。')
   } finally {
+    // 流格式异常时主动断开底层读取，避免后台继续消费已放弃的响应。
+    try { await reader.cancel() } catch { /* 连接已中断时保留前面的业务错误。 */ }
     reader.releaseLock()
   }
   throw new Error('未收到结束帧，请核对调用记录。')

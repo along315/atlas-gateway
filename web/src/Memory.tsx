@@ -9,7 +9,7 @@ const slots = { language: '常用语言', preference: '服务偏好', product: '
 
 /** 管理单一账号的结构化记忆、历史与缓存。@param props 当前目标编号字符串及操作控制器。@returns 编辑器和检索验证面板。@throws 无。 */
 function Editor({ target, actions }: { target: string, actions: Actions }) {
-  const [confirm, setConfirm] = useState(false)
+  const [confirm, setConfirm] = useState<number>()
   const [query, setQuery] = useState('')
   const [report, setReport] = useState('')
   const suffix = target ? '?user_id=' + encodeURIComponent(target) : ''
@@ -40,7 +40,7 @@ function Editor({ target, actions }: { target: string, actions: Actions }) {
       /** 按修订号保存用户记忆。无参数，异步返回结果提示，接口异常交由控制器处理。 */
       async () => {
         const result = await api<Snapshot>(path, { method: 'PUT', body: JSON.stringify({ slots: changes, history, revision: snapshot.revision }) })
-        setConfirm(false)
+        setConfirm(undefined)
         return '记忆已保存 · 保留 ' + result.history.length + ' 条历史'
       })
   }
@@ -50,9 +50,15 @@ function Editor({ target, actions }: { target: string, actions: Actions }) {
     void actions.run(
       /** 删除记忆并索引凭证。无参数，异步返回结果提示，接口异常交由控制器处理。 */
       async () => {
+        // 删除接口不接受修订条件，提交前先复查，防止页面停留期间覆盖其他会话的修改。
+        const latest = await api<Snapshot>(path)
+        if (confirm !== latest.revision) {
+          setConfirm(undefined)
+          throw new Error('记忆已发生变化，请复核最新内容后再删除。')
+        }
         const result = await api<Deletion>(path, { method: 'DELETE' })
         setQuery('')
-        setConfirm(false)
+        setConfirm(undefined)
         setReport(result.report_id)
         return '删除已提交，详见删除凭证'
       })
@@ -79,14 +85,14 @@ function Editor({ target, actions }: { target: string, actions: Actions }) {
         <div className="between">
           {(snapshot.history.length > 0 || Object.keys(snapshot.slots).length > 0) && <button className="danger" type="button" disabled={locked} onClick={
             /** 切换删除确认区。无参数，无返回值，无异常。 */
-            () => setConfirm(!confirm)}><Trash2 />删除记忆</button>}
-          <button className="primary" type="submit" disabled={locked || confirm}>保存记忆</button>
+            () => setConfirm(confirm === snapshot.revision ? undefined : snapshot.revision)}><Trash2 />删除记忆</button>}
+          <button className="primary" type="submit" disabled={locked || confirm === snapshot.revision}>保存记忆</button>
         </div>
       </form>
-      {confirm && <div className="notice danger between"><span>将清除该用户的槽位、历史和检索缓存。</span>
+      {confirm === snapshot.revision && <div className="notice danger between"><span>将清除该用户的槽位、历史和检索缓存。</span>
         <div className="actions"><button onClick={
           /** 撤销删除意图。无参数，无返回值，无异常。 */
-          () => setConfirm(false)}>取消</button><button disabled={locked} className="danger" onClick={erase}>确认删除</button></div></div>}
+          () => setConfirm(undefined)}>取消</button><button disabled={locked} className="danger" onClick={erase}>确认删除</button></div></div>}
     </section>
     <div className="stack">
       <section className="panel stack">

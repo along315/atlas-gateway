@@ -2,13 +2,13 @@
 
 给多个业务提供统一模型入口。维护虚拟密钥和路由版本，检查限额、熔断、回退及调用明细，区分真实用量、估算和待核对费用。
 
-[查看实机操作视频 · 22.9 秒](docs/media/walkthrough.mp4)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
+[查看实机操作视频 · 23.4 秒](docs/media/walkthrough.mp4)　[五轮复审与复验](docs/RELEASE.md)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
 
 ![模型治理网关的操作工作台](docs/media/overview.png)
 
 ## 运行自己的实例
 
-需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。使用能读取此私有仓库的 GitHub 账号。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
+需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。公开仓库可以直接克隆。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
 
 ```bash
 git clone https://github.com/along315/atlas-gateway.git
@@ -21,9 +21,28 @@ curl -fsS http://127.0.0.1:8615/health
 
 打开 [本机工作台](http://127.0.0.1:8615/)，使用刚创建的账号和交互输入的口令登录。默认仅监听回环地址。远程部署需要 HTTPS 代理，按[正式部署与恢复](docs/QUICKSTART.md)初始化。
 
-按网关启用手册完成 P03 评测凭据绑定、候选复核和路由发布。用 /api/v1/chat/completions 发起首个带幂等键的请求，按返回编号对账。生产档初始节点关闭，必须由店铺管理员放行。
+## 在开放模型路由前完成一笔服务移交
+
+1. 管理员打开「服务移交」→「登记本店商品」，新商品编码填 `GARDEN-PASS`，公开名称填“植物园通行证”，服务队列填“园区服务”。点击「登记商品」，在商品编码处填入同一编号，用「MCP 查商品」核对公开资料。
+2. 发起通道选「平台移交」，点击「发起移交」并记下任务编号。同店审核员或管理员从「移交记录」打开该笔待审批任务，审批通道选「平台审批」，核对商品后点「批准」。
+3. 在「移交详情」点击「查询 A2A 分派」，核对“园区服务”队列、批准状态和协议事件。若回执超时，先重新查这笔记录。这里确认了网关内的分派，外部工单是否送达还需对端回执。
+4. 正式档位的新店默认关闭模型路由。要开放文字 CLI，先配置同店 P03 双向服务授权并在 `ATLAS_GATEWAY_CLIENTS_JSON` 为本店授予 `atlas-evals` 调用权。在「候选发布」用凭据引用 `shared` 创建候选，交给 P03 以「网关候选」运行含安全与业务用例的冻结套件。选离线断言或独立共享裁判，每条至少预留两次候选调用。取得双档实测及核心门禁均通过的同一份报告后，在「P03 发布验收」选目标节点、填评测编号并「核验并启用」。候选过期或策略变化需重新评测。
 
 [网关启用](docs/GATEWAY_SETUP.md)
+
+[独立工作树管理](docs/WORKTREES.md)
+
+## 候选试调与版本签收
+
+原有空店必须先有可用模型才可评测。现在候选仅向获授权的评测服务开放，按同店清单和调用记录校验实测证据，未签收前不能承接客户流量。
+
+单机可做移交和审批。对外开放模型仍需 P03 绑定、真实提供方、独立凭据、限额和签收。
+
+[业务复核](docs/BUSINESS_REVIEW.md) · [页面复核](docs/FRONTEND_REVIEW.md) · [部署与账号](docs/DEPLOYMENT_REVIEW.md) · [升级和回退](docs/UPGRADE.md) · [就绪检查](docs/READINESS.md)
+
+下图来自本机 HTTPS 配置，使用独立空库创建管理员后登录。没有导入演练数据。部署时先用 `/health` 确认进程存活，再检查 `/ready` 和管理员接口 `/api/admin/readiness`。上游凭据及模型效果另行验收。
+
+![模型治理网关首次登录](docs/media/production.png)
 
 ## 复现视频中的案例
 
@@ -72,6 +91,10 @@ flowchart LR
 
 | 命令 | 作用 |
 |---|---|
+| `./scripts/verify-release.sh fresh` | 用正式配置从版本 SQL 建立独立空库，检查两店权限、会话与本仓业务 |
+| `./scripts/verify-release.sh upgrade` | 通过 Git 历史恢复上版结构，带数据升级并执行相同检查 |
+| `./scripts/atlas.sh account create editor shop-a operator 运营` | 交互创建独立岗位账号 |
+| `./scripts/atlas.sh account revoke editor shop-a operator` | 撤销该账号已有会话 |
 | `./scripts/atlas.sh config` | 校验配置，不输出完整密钥 |
 | `./scripts/atlas.sh test` | 构建页面并在隔离容器中运行后端测试 |
 | `./scripts/atlas.sh logs app` | 查看近期应用日志 |

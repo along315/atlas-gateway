@@ -8,8 +8,13 @@
 | POST | `/api/auth/login` | 校验 Login、Request 来源和 Session，给 Response 设置 Cookie，返回身份字典，失败抛 401 或 429 |
 | POST | `/api/auth/logout` | 从 Request 读取令牌，在 Session 和 Response 同时撤销，返回状态字典，数据库异常回滚 |
 | GET | `/api/auth/me` | 返回 Actor 身份字典，身份缺失由依赖抛 401 |
-| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422 |
+| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException |
+| GET | `/ready` | 接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常 |
+| GET | `/api/admin/readiness` | 按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException |
 | POST | `/api/v1/chat/completions` | 接收 request、body 和请求级 session，返回标准对话对象或 SSE，鉴权、配额、防护、不可用时抛 HTTPException |
+| GET | `/api/gateway/candidates` | 由 me（Actor）和 session（Session）查本店最近百个候选，返回字典，数据库异常向上传递 |
+| POST | `/api/gateway/candidates` | 以 body（CandidateCreate）为 me（Actor）在 session（Session）登记候选，返回字典，非法配置或版本抛 422/409 |
+| DELETE | `/api/gateway/candidates/{identifier}` | 用 identifier（str）、me（Actor）和 session（Session）撤销新请求资格，返回字典，越店或已发布抛 404/409 |
 | GET | `/api/gateway/handoffs` | 按 me 的权限从 session 返回最近百条移交列表，存储异常向上传递 |
 | POST | `/api/gateway/handoffs` | 给 me 在 session 建立 body 所述任务，返回任务与表单字典，参数或幂等冲突抛 HTTPException |
 | POST | `/api/gateway/handoffs/{task_id}/decision` | 按 me 对 task_id 的 body 执行审批，提交 session 返回任务表单，冲突或权限不足抛 HTTPException |
@@ -24,8 +29,11 @@
 | POST | `/api/a2ui/{task_id}/validate` | 在 session 校验 me 所见 task_id 的 body 表单，返回通过标记，非法组件、动作或绑定抛 422 |
 | POST | `/api/gateway/products` | 用 session 为 me 登记 body 商品，返回公开编号，重复或材料不合规抛 409/422 |
 | GET | `/api/gateway` | 按 me 店铺在 session 查询路由、累计账单和近期事件，返回控制台字典，数据库异常向上传递 |
+| PUT | `/api/gateway/routes` | 按 body（RouteChange）发布 me（Actor）店铺的自动路由，使用 session（Session）返回版本字典，冲突抛 409 |
+| GET | `/api/gateway/quotas` | 以 model（逻辑模型名）、key_id（可空密钥编号）、me（Actor）和 session（Session）查三级配额 |
 | PUT | `/api/gateway/quotas` | 将 me 的配额变更 body 写入 session，返回新版本，过期修改抛 409 |
-| PUT | `/api/gateway/providers/{provider}` | 为 me 在 session 切换 provider 的 body 配置，返回版本，配置、门禁或并发错误抛 422/409/503 |
+| GET | `/api/gateway/billing` | 以 limit（int）、before（可空时间戳 float）、before_id（可空编号 str）翻页 |
+| PUT | `/api/gateway/providers/{provider}` | 在 session（Session）为 me（Actor）按 body（ProviderChange）配置 provider（主备标识） |
 | GET | `/api/gateway/versions` | 从 session 返回 me 店铺最近百次策略快照字典，数据库异常向上传递 |
 | POST | `/api/gateway/providers/{provider}/fault` | 为 me 的 provider 写入 body 指定的故障数，提交 session 返回剩余次数，外部模式抛 409 |
 | POST | `/api/gateway/keys` | 为 me 的店铺创建 body 指定模型的令牌摘要，提交 session 返回一次性明文，危险标签抛 422 |
@@ -35,6 +43,6 @@
 | DELETE | `/api/gateway/memory` | 按 me 授权原子删除 user_id 记忆和缓存，提交 session 返回报告，越权或不存在抛 403/404 |
 | GET | `/api/gateway/memory/search` | 在 session 的授权 user_id 检索缓存内匹配 q，按 me 权限返回列表，越权或风险抛 HTTPException |
 | GET | `/api/gateway/erasures/{report_id}` | 在 session 按 report_id 返回 me 可见的本店报告字典，无报告或无权抛 404 |
-| POST | `/api/gateway/benchmark` | 为 me 的店铺在 session 保存离线同集对照，返回分场景结果，防护错误抛 HTTPException |
+| POST | `/api/gateway/benchmark` | 为 me（Actor）在 session（Session）运行 experiment（可空 Experiment）同集对照 |
 | GET | `/api/gateway/benchmarks/{comparison_id}` | 从 session 读取 me 可见的 comparison_id 对照结果，返回字典，越店或不存在抛 404 |
 | POST | `/api/gateway/versions/{target}/restore` | 为 me 在 session 把 target 快照按 body 当前版本重新发布，返回版本，冲突、无证据或越店抛 HTTPException |

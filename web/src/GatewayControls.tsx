@@ -23,6 +23,7 @@ export function newId() {
 
 /** 提取已处理的接口错误。@param error 未知异常对象。@returns 公开提示字符串。@throws 无。 */
 function message(error: unknown) {
+  if (error instanceof DOMException && error.name === 'TimeoutError') return '请求超时，请先刷新核对服务端记录。'
   return error instanceof Error ? error.message : '操作失败，请稍后重试。'
 }
 
@@ -42,7 +43,9 @@ export function useRead<T>(path: string, revision: number) {
       /** 只接收仍在查看的数据。@returns 无参数，返回异步空值。@throws 无，取消时静默丢弃。 */
       async function fetchSnapshot() {
         try {
-          const data = await api<T>(path, { signal: controller.signal })
+          // 切换页面时静默取消，网络一直未响应则显示可恢复的读取失败。
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)])
+          const data = await api<T>(path, { signal })
           if (!controller.signal.aborted) save({ path, data, revision })
         } catch (error) {
           if (!controller.signal.aborted) save({ path, error: message(error), revision })

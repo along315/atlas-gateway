@@ -165,6 +165,24 @@ CREATE TABLE gw_comparison (
     PRIMARY KEY (id)
 );
 
+CREATE TABLE gw_candidate (
+    id VARCHAR(36) NOT NULL,
+    shop_id VARCHAR(100) NOT NULL,
+    version INTEGER NOT NULL,
+    secret_ref VARCHAR(64) NOT NULL,
+    source VARCHAR(16) NOT NULL,
+    models JSON NOT NULL,
+    fingerprint VARCHAR(64) NOT NULL,
+    remaining INTEGER NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    gate_run VARCHAR(96),
+    created_at FLOAT NOT NULL,
+    expires_at FLOAT NOT NULL,
+    PRIMARY KEY (id)
+);
+
+CREATE INDEX gw_candidate_shop_time ON gw_candidate (shop_id, created_at);
+
 CREATE TABLE gw_handoff (
     id VARCHAR(36) NOT NULL,
     shop_id VARCHAR NOT NULL,

@@ -4,19 +4,21 @@ import json
 import os
 import re
 import secrets
+import time
 from copy import deepcopy
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import Field
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
 
 from .core import Account, Actor, actor, audit, db, digest, peer, require
 from .gateway_models import (
-    Chat, ModelName, StrictBody, UpstreamFailure, cost, guard, inspect_chat,
+    DEFAULT_ROUTES, Chat, ModelName, Scene, StrictBody, UpstreamFailure, cost, guard, inspect_chat,
     configured_models, configured_source, local_call, route, verified_result,
 )
+from .gateway_release import find_candidate, identity, production_ready, router as release_router, valid_deployment, verify_report
 from .gateway_runtime import eligible, router as chat_router
 from .gateway_protocols import router as protocol_router
 from .gateway_store import (
@@ -26,6 +28,7 @@ from .gateway_store import (
 
 router = APIRouter()
 router.include_router(chat_router)
+router.include_router(release_router)
 router.include_router(protocol_router)
 view = require("operator", "reviewer")
 admin = require("admin")
@@ -50,6 +53,17 @@ class ProviderChange(StrictBody):
     enabled: bool
     mode: Literal["offline", "external"]
     secret_ref: str = Field(default="", pattern=r"^[a-zA-Z0-9_.-]{0,64}$")
+    candidate_id: str | None = Field(default=None, pattern=r"^[0-9a-f-]{36}$")
+    gate_run: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,96}$")
+
+
+class RouteChange(StrictBody):
+    """以完整场景表和期望策略版本发布自动选路，不改变显式指定的模型。"""
+
+    version: int = Field(ge=1, strict=True)
+    general: Literal["atlas-lite", "atlas-pro"]
+    writing: Literal["atlas-lite", "atlas-pro"]
+    complaint: Literal["atlas-lite", "atlas-pro"]
 
 
 class Fault(StrictBody):
@@ -94,8 +108,10 @@ def overview(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
     """按 me 店铺在 session 查询路由、累计账单和近期事件，返回控制台字典，数据库异常向上传递。"""
     shop = me.shop_id
     rule = policy(session, shop)
+    shared_models = {}
     try:
-        shared = {"source": configured_source("shared"), "model": configured_models(shop, "shared")["atlas-lite"]}
+        shared_models = configured_models(shop, "shared")
+        shared = {"source": configured_source("shared"), "model": shared_models["atlas-lite"]}
     except UpstreamFailure as error:
         shared = {"error": str(error)}
     providers = []
@@ -103,9 +119,16 @@ def overview(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
         config, health = rule.config["providers"][name], rule.health[name]
         selected = eligible(session, rule, config)
         source = "offline" if config["mode"] == "offline" else config.get("source", "upstream")
-        if selected and config["secret_ref"] == "shared":
-            selected = (shared.get("source") == source
-                        and shared.get("model") == config.get("models", {}).get("atlas-lite"))
+        if production(session):
+            selected = production_ready(shop, config, health)
+        elif selected and config["mode"] == "external":
+            try:
+                mapping, channel, fingerprint = identity(shop, config["secret_ref"], False)
+                selected = (mapping == config.get("models") and channel == source
+                            and (not config.get("model_version") or config["model_version"] == fingerprint))
+            except UpstreamFailure:
+                selected = False
+        selected = selected and (health["state"] == "closed" or health["retry_at"] <= time.time())
         providers.append({"id": name, **config, "state": health["state"], "failures": health["failures"],
                           "eligible": selected, "source": source, "retry_at": iso(health["retry_at"]),
                           "remaining": health["fault"]})
@@ -116,6 +139,7 @@ def overview(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
         func.sum(case((Call.price_version == PRICE_VERSION, Call.cost_cents), else_=0)),
         func.sum(case((Call.fallback.is_(True), 1), else_=0)),
         func.sum(case((Call.price_version == UNPRICED, 1), else_=0)),
+        func.sum(case((Call.price_version.like("rate:%"), Call.cost_cents), else_=0)),
     ).select_from(Call).where(Call.shop_id == shop)).one()
     calls = session.scalars(select(Call).where(Call.shop_id == shop).order_by(Call.created_at.desc()).limit(100))
     events = session.scalars(select(Event).where(Event.shop_id == shop).order_by(Event.created_at.desc()).limit(100))
@@ -123,10 +147,10 @@ def overview(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
     result = {
         "mode": next(iter(active_modes)) if len(active_modes) == 1 else "mixed" if active_modes else "external",
         "ready": bool(active_modes), "profile": "production" if production(session) else "demo",
-        "shared": shared, "source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else None,
-        "version": rule.version, "providers": providers,
+        "shared": shared, "shared_models": shared_models, "source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else None,
+        "version": rule.version, "providers": providers, "routes": rule.config.get("routes", DEFAULT_ROUTES),
         "quotas": usage(session, rule, me.user_id, "atlas-auto"),
-        "stats": dict(zip(("requests", "success", "cost_cents", "fallbacks", "unpriced"), (value or 0 for value in totals))),
+        "stats": dict(zip(("requests", "success", "cost_cents", "fallbacks", "unpriced", "external_cost_cents"), (value or 0 for value in totals))),
         "tools": [{"name": name, "risk": risk} for name, risk in TOOLS.items()],
         "keys": [{"id": k.id, "name": k.name, "model": k.model, "active": k.active} for k in keys],
         "calls": [call_summary(c) for c in calls],
@@ -147,6 +171,58 @@ def archive(session: Session, me: Actor, rule: Policy, version: int, config: dic
     record(session, me, "policy", f"策略 v{rule.version}，{reason}")
     session.commit()
     return {"version": rule.version}
+
+
+@router.put("/gateway/routes")
+def change_routes(body: RouteChange, me: Actor = Depends(admin), session: Session = Depends(db)) -> dict:
+    """按 body（RouteChange）发布 me（Actor）店铺的自动路由，使用 session（Session）返回版本字典，冲突抛 409。"""
+    rule = policy(session, me.shop_id, lock=True)
+    config = {**rule.config, "routes": body.model_dump(exclude={"version"})}
+    return archive(session, me, rule, body.version, config, "更新场景自动选路")
+
+
+@router.get("/gateway/quotas")
+def read_quotas(model: ModelName = "atlas-auto", key_id: str | None = None, me: Actor = Depends(view),
+                session: Session = Depends(db)) -> dict:
+    """以 model（逻辑模型名）、key_id（可空密钥编号）、me（Actor）和 session（Session）查三级配额。
+    返回三层用量字典，密钥不存在或越店抛 404，模型不符抛 409。
+    """
+    principal = me.user_id
+    if key_id is not None:
+        key = session.scalar(select(Credential).where(Credential.shop_id == me.shop_id, Credential.id == key_id))
+        if not key:
+            raise HTTPException(404, "未找到本店密钥")
+        if key.model != model:
+            raise HTTPException(409, "密钥未绑定该模型")
+        principal = "key:" + key.id
+    rule = policy(session, me.shop_id)
+    result = {"items": usage(session, rule, principal, model)}
+    session.commit()
+    return result
+
+
+@router.get("/gateway/billing")
+def billing(limit: int = Query(50, ge=1, le=100), before: float | None = Query(None, gt=0, allow_inf_nan=False),
+            before_id: str | None = Query(None, max_length=48), me: Actor = Depends(view),
+            session: Session = Depends(db)) -> dict:
+    """以 limit（int）、before（可空时间戳 float）、before_id（可空编号 str）翻页。
+    按 me（Actor）在 session（Session）查本店，返回明细和下一页游标字典，游标不完整抛 422。
+    """
+    statement = select(Call).where(Call.shop_id == me.shop_id)
+    if before_id and before is None:
+        raise HTTPException(422, "账单游标缺少时间戳")
+    if before is not None:
+        boundary = Call.created_at < before
+        if before_id:
+            # 同一微秒内可能有多条记录，用稳定的第二排序键保证不丢失账单。
+            boundary = boundary | ((Call.created_at == before) & (Call.id < before_id))
+        statement = statement.where(boundary)
+    rows = session.scalars(statement.order_by(Call.created_at.desc(), Call.id.desc()).limit(limit + 1)).all()
+    items = [{**call_summary(row), "principal": row.principal, "requested": row.requested,
+              "billing": row.attempts[-1]["billing"] if row.attempts else
+              "unconfirmed" if row.price_version == UNPRICED else "not_sent"} for row in rows[:limit]]
+    return {"items": items, "next_before": rows[limit - 1].created_at if len(rows) > limit else None,
+            "next_before_id": rows[limit - 1].id if len(rows) > limit else None}
 
 
 @router.put("/gateway/quotas")
@@ -209,36 +285,84 @@ def release_binding(session: Session, shop_id: str, ref: str, models: dict) -> d
         raise HTTPException(409, "生产发布必须绑定评测目标与样本快照") from error
 
 
+def fetch_report(me: Actor, run: str) -> dict:
+    """按 me（Actor）店铺读取 run（str）已完成报告，返回字典，凭证不可读抛 503。"""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", run):
+        raise HTTPException(409, "评测运行号无效")
+    try:
+        # 此处只读取已签发结果，无模型推理。长时推理在 P03 发起的独立评测请求内进行。
+        response = peer("atlas-evals", me, "GET", "/api/runs/" + run, timeout=5)
+        if response.status_code != 200 or not isinstance(result := response.json(), dict):
+            raise ValueError
+        return result
+    except (HTTPException, TypeError, ValueError, RecursionError) as error:
+        raise HTTPException(503, "P03 评测报告暂不可读") from error
+
+
 @router.put("/gateway/providers/{provider}")
-def change_provider(provider: Provider, body: ProviderChange, me: Actor = Depends(admin),
+def change_provider(provider: Provider, body: ProviderChange, response: Response, me: Actor = Depends(admin),
                     session: Session = Depends(db)) -> dict:
-    """为 me 在 session 切换 provider 的 body 配置，返回版本，配置、门禁或并发错误抛 422/409/503。"""
-    run_id, mapping, binding, source = "", {}, None, None
-    if body.mode == "offline" and production(session):
+    """在 session（Session）为 me（Actor）按 body（ProviderChange）配置 provider（主备标识）。
+    用 response（Response）标记旧凭证待签收，返回版本字典，非法配置、门禁或并发冲突抛 HTTPException。
+    """
+    live, run_id, mapping, binding, source = production(session), "", {}, None, None
+    report, fingerprint = None, ""
+    if body.mode == "offline" and live:
         raise HTTPException(409, "生产档位不允许配置离线模型")
+    if bool(body.candidate_id) != bool(body.gate_run):
+        raise HTTPException(422, "候选和评测运行号必须同时提交")
     if body.mode == "external" and body.enabled:
         guard(body.secret_ref, "输入")
         try:
-            mapping = configured_models(me.shop_id, body.secret_ref)
-            source = configured_source(body.secret_ref)
+            mapping, source, fingerprint = identity(me.shop_id, body.secret_ref, live)
         except UpstreamFailure as error:
             raise HTTPException(422, str(error)) from error
-        # 在加锁前完成跨服务调用，随后以版本检查保证没有并发覆盖。
-        run_id = gate_id(me.shop_id, body.secret_ref)
-        binding = release_binding(session, me.shop_id, body.secret_ref, mapping)
-        result = gate_result(me, run_id, binding)
-        if result != "passed":
-            record(session, me, "gate_blocked", "评测门禁未通过或缺少证据", provider)
-            session.commit()
-            raise HTTPException(503 if result == "unavailable" else 409, "P03 门禁未通过或缺少完整评测")
-    elif body.secret_ref:
-        raise HTTPException(422, "离线或禁用供应商不得携带凭据引用")
+        # 外部读报告期间不持有本地写锁。加锁后再次核对版本、时限、撤销与部署，不接受迟到覆盖。
+        session.rollback()
+        if body.candidate_id:
+            run_id = body.gate_run
+            report = fetch_report(me, run_id)
+        else:
+            run_id = gate_id(me.shop_id, body.secret_ref)
+            binding = release_binding(session, me.shop_id, body.secret_ref, mapping)
+            result = gate_result(me, run_id, binding)
+            if result != "passed":
+                record(session, me, "gate_blocked", "评测门禁未通过或缺少证据", provider)
+                session.commit()
+                raise HTTPException(503 if result == "unavailable" else 409, "P03 门禁未通过或缺少完整评测")
+    elif body.secret_ref or body.candidate_id:
+        raise HTTPException(422, "离线或禁用供应商不得携带凭据引用、候选或评测")
     rule = policy(session, me.shop_id, lock=True)
+    if body.version != rule.version:
+        raise HTTPException(409, "策略已更新，请刷新后重试")
     config = deepcopy(rule.config)
-    config["providers"][provider].update(enabled=body.enabled, mode=body.mode,
-                                         secret_ref=body.secret_ref, gate_run=run_id, models=mapping,
-                                         binding=binding, source=source)
-    if not any(p["enabled"] for p in config["providers"].values()):
+    if report is not None:
+        candidate = find_candidate(session, me.shop_id, body.candidate_id)
+        valid_deployment(session, candidate, rule)
+        if candidate.secret_ref != body.secret_ref or candidate.fingerprint != fingerprint:
+            raise HTTPException(409, "候选不属于此次部署")
+        try:
+            binding = verify_report(session, candidate, report, run_id)
+        except HTTPException:
+            record(session, me, "gate_blocked", "双档评测证据未通过签收", provider)
+            session.commit()
+            raise
+        candidate.status, candidate.gate_run = "released", run_id
+    elif live and body.enabled:
+        # 老版本只评测了裁判。保留迁移提案便于补做回归，绝不替换在线节点或给提案分流。
+        config.setdefault("pending_providers", {})[provider] = {
+            "models": mapping, "secret_ref": body.secret_ref, "gate_run": run_id, "gate_status": "pending_receipt"}
+        response.status_code = 202
+        return archive(session, me, rule, body.version, config, f"旧评测待签收，未启用 {provider}")
+    config.get("pending_providers", {}).pop(provider, None)
+    config["providers"][provider] = {
+        "name": config["providers"][provider]["name"], "enabled": body.enabled, "mode": body.mode,
+        "secret_ref": body.secret_ref, "gate_run": run_id, "models": mapping, "binding": binding, "source": source,
+        "profile": "production" if live else "demo", "candidate_id": body.candidate_id,
+        "gate_status": "released" if report is not None else "unsigned",
+        "model_version": fingerprint if report is not None else "",
+    }
+    if not live and not any(p["enabled"] for p in config["providers"].values()):
         raise HTTPException(409, "必须保留至少一个可用供应商")
     rule.health = {**rule.health, provider: clean_health()}
     return archive(session, me, rule, body.version, config, f"更新 {provider} 供应商")
@@ -257,7 +381,7 @@ def versions(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
 def fault(provider: Provider, body: Fault, me: Actor = Depends(admin), session: Session = Depends(db)) -> dict:
     """为 me 的 provider 写入 body 指定的故障数，提交 session 返回剩余次数，外部模式抛 409。"""
     rule = policy(session, me.shop_id, lock=True)
-    if rule.config["providers"][provider]["mode"] != "offline":
+    if production(session) or rule.config["providers"][provider]["mode"] != "offline":
         raise HTTPException(409, "只允许对离线供应商注入故障")
     rule.health = {**rule.health, provider: {**rule.health[provider], "fault": body.count}}
     record(session, me, "drill", f"设置离线故障 {body.count} 次", provider)
@@ -403,19 +527,54 @@ SAMPLES = (
 )
 
 
+class Sample(StrictBody):
+    """单条合成验收问题、预期场景和必要的断言词，不保存真实业务会话。"""
+
+    scene: Scene
+    question: Text
+    required: list[Text] = Field(min_length=1, max_length=8)
+
+
+class Experiment(StrictBody):
+    """限制每次同集对照工作量，防止超大任务长时间占用请求线程。"""
+
+    samples: list[Sample] = Field(min_length=1, max_length=100)
+
+
 @router.post("/gateway/benchmark")
-def benchmark(me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
-    """为 me 的店铺在 session 保存离线同集对照，返回分场景结果，防护错误抛 HTTPException。"""
+def benchmark(experiment: Experiment | None = None, me: Actor = Depends(view), session: Session = Depends(db)) -> dict:
+    """为 me（Actor）在 session（Session）运行 experiment（可空 Experiment）同集对照。
+    返回分场景结果字典，生产、重复问题和敏感输入抛 HTTPException。
+    """
+    if production(session):
+        raise HTTPException(409, "生产档位不运行离线对照，请使用候选评测")
+    samples = SAMPLES
+    if experiment:
+        samples = [(item.scene, item.question.strip(), tuple(term.strip() for term in item.required))
+                   for item in experiment.samples]
+        # 相同问题不能分配到不同场景重复参与统计，拒绝对空断言或脱敏前的内容做持久化。
+        if len({question.casefold() for _, question, _ in samples}) != len(samples):
+            raise HTTPException(422, "对照集内问题不可重复")
+        for _, question, required in samples:
+            if not question or not all(required):
+                raise HTTPException(422, "问题和断言词不能为空")
+            guard(question, "输入")
+            for keyword in required:
+                guard(keyword, "输入")
+    rule = policy(session, me.shop_id)
+    routes, version = rule.config.get("routes", DEFAULT_ROUTES), rule.version
+    # 实验只读取固定的策略版本，不在读取外部门禁期间持有首次建库的写锁。
+    session.commit()
     items, details = [], []
     for model in ("atlas-lite", "atlas-pro", "atlas-auto"):
         for scene in ("general", "writing", "complaint"):
             row = dict(scene=scene, model=model, total=0, passed=0, cost_cents=0, retries=0, fallbacks=0)
-            for expected_scene, question, required in SAMPLES:
+            for expected_scene, question, required in samples:
                 if expected_scene != scene:
                     continue
                 body = Chat.model_validate({"model": model, "messages": [{"role": "user", "content": question}]})
                 inspect_chat(body)
-                detected, chosen = route(body, None)
+                detected, chosen = route(body, None, routes)
                 choice, tokens = verified_result(body, local_call(body, chosen, detected))
                 output = choice["message"]["content"]
                 passed = detected == scene and all(term in output for term in required)
@@ -425,10 +584,14 @@ def benchmark(me: Actor = Depends(view), session: Session = Depends(db)) -> dict
                 row["cost_cents"] += charge
                 details.append(dict(model=model, selected=chosen, scene=scene, question=question,
                                     response=output, expected=required, passed=passed, cost_cents=charge))
+            if not row["total"]:
+                continue
             row["per_success_cents"] = row["cost_cents"] / row["passed"] if row["passed"] else None
             items.append(row)
     run_id = gate_id(me.shop_id, "benchmark")
     result = {"price_version": PRICE_VERSION, "mode": "offline", "currency": "USD", "items": items,
+              "policy_version": version, "routes": routes, "dataset_digest": digest(json.dumps(samples)),
+              "dataset": "custom" if experiment else "builtin",
               "details": details, "gate": gate_result(me, run_id), "gate_run": run_id}
     comparison = Comparison(shop_id=me.shop_id, result=result)
     session.add(comparison)
@@ -463,6 +626,7 @@ def restore(target: int, body: Restore, me: Actor = Depends(admin), session: Ses
     session.rollback()
     if not any(node["enabled"] for node in config["providers"].values()):
         raise HTTPException(409, "不能回退到无可用供应商的策略")
+    reports = {}
     for node in config["providers"].values():
         if production(session) and node["enabled"] and node["mode"] == "offline":
             raise HTTPException(409, "生产档位不能恢复离线模型")
@@ -476,11 +640,28 @@ def restore(target: int, body: Restore, me: Actor = Depends(admin), session: Ses
                 raise HTTPException(409, "历史版本的上游模型已变更")
         except UpstreamFailure as error:
             raise HTTPException(422, str(error)) from error
+        if node.get("gate_status") == "released":
+            reports[node["candidate_id"]] = fetch_report(me, node["gate_run"])
+            continue
+        if production(session):
+            raise HTTPException(409, "生产禁止恢复未签收的历史部署")
         node["gate_run"] = gate_id(me.shop_id, ref)
         node["binding"] = release_binding(session, me.shop_id, ref, node["models"])
         if gate_result(me, node["gate_run"], node["binding"]) != "passed":
             raise HTTPException(409, "旧版本依赖的供应商未通过当前门禁")
     rule = policy(session, me.shop_id, lock=True)
+    for node in config["providers"].values():
+        if node.get("gate_status") != "released" or not node["enabled"]:
+            continue
+        row = find_candidate(session, me.shop_id, node["candidate_id"])
+        try:
+            current = identity(me.shop_id, node["secret_ref"], production(session))[2]
+        except UpstreamFailure as error:
+            raise HTTPException(409, "历史部署已失效") from error
+        if (row.status != "released" or row.gate_run != node["gate_run"] or current != row.fingerprint
+                or node["model_version"] != current
+                or verify_report(session, row, reports[row.id], row.gate_run) != node["binding"]):
+            raise HTTPException(409, "历史签收与当前部署不符")
     # 回退只恢复配置，保留当前计数、账单和相同节点的实时熔断状态。
     rule.health = {key: rule.health[key] if node == rule.config["providers"][key] else clean_health()
                    for key, node in config["providers"].items()}

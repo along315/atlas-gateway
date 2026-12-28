@@ -227,6 +227,8 @@ def initialize(session: Session, shop_id: str) -> None:
 
 def seed(session: Session, shop_id: str) -> None:
     """显式向 session 加载 shop_id 的离线演示样本，返回空值，数据库错误向上传递。"""
+    if production(session):
+        raise HTTPException(409, "生产档位禁止加载演示商品")
     initialize(session, shop_id)
     session.execute(insert_for(session, Product).values(
         shop_id=shop_id, product_id="TRAVEL-01", title="远行服务包", service="专属出行服务"
@@ -282,3 +284,22 @@ def usage(session: Session, rule: Policy, principal: str, model: str, reserve: b
             set_={k: stmt.excluded[k] for k in ("minute", "month", "rpm_used", "monthly_used")}
         ))
     return rows
+
+
+class Candidate(Base):
+    """将限时评测资格、模型部署指纹与签收运行编号绑定在同店、同一策略版本下。"""
+
+    __tablename__ = "gw_candidate"
+    __table_args__ = (Index("gw_candidate_shop_time", "shop_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    shop_id: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int]
+    secret_ref: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(16))
+    models: Mapped[dict] = mapped_column(JSON)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    remaining: Mapped[int]
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    gate_run: Mapped[str | None] = mapped_column(String(96))
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
+    expires_at: Mapped[float] = mapped_column(Float)
